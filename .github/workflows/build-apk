@@ -1,0 +1,253 @@
+name: Build StudioVoice AI APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Создать GitHub Release с готовыми APK"
+        required: false
+        type: boolean
+        default: true
+      run_tests:
+        description: "Запустить unit-тесты DSP перед сборкой"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  SHERPA_VERSION: "2.0.4"
+  SHERPA_AAR_NAME: "sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+  SHERPA_AAR_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+  DPDFNET_48K_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet2_48khz_hr.onnx"
+  DPDFNET_8_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet8.onnx"
+  GTCRN_URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+  GTCRN_SHA256: "e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"
+
+jobs:
+  build:
+    name: Unzip & Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip project archive if uploaded as ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$GITHUB_WORKSPACE"
+
+          if [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
+            echo "settings.gradle.kts not found at root — searching for project ZIP archive..."
+            ZIP_FILE=""
+            if [ -f "studio-voice-ai.zip" ]; then
+              ZIP_FILE="studio-voice-ai.zip"
+            else
+              ZIP_FILE=$(find . -maxdepth 2 -type f -name "*.zip" | head -n 1 || true)
+            fi
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::Neither settings.gradle.kts nor a project .zip file was found in the repository!"
+              exit 1
+            fi
+
+            echo "Found archive: $ZIP_FILE"
+            TMP_EXTRACT=$(mktemp -d)
+            unzip -q -o "$ZIP_FILE" -d "$TMP_EXTRACT"
+
+            # Locate settings.gradle.kts inside extracted contents (handles flat or single-root-folder zips)
+            SETTINGS_PATH=$(find "$TMP_EXTRACT" -maxdepth 4 -type f -name "settings.gradle.kts" | head -n 1 || true)
+            if [ -z "$SETTINGS_PATH" ]; then
+              echo "::error::Archive $ZIP_FILE does not contain settings.gradle.kts!"
+              rm -rf "$TMP_EXTRACT"
+              exit 1
+            fi
+
+            ROOT_DIR=$(dirname "$SETTINGS_PATH")
+            echo "Project root inside archive: $ROOT_DIR"
+
+            # Safe copy into a clean build subdirectory so we never overwrite .git or .github
+            BUILD_DIR="$GITHUB_WORKSPACE/_android_project"
+            rm -rf "$BUILD_DIR"
+            mkdir -p "$BUILD_DIR"
+            cp -a "$ROOT_DIR"/. "$BUILD_DIR"/
+            rm -rf "$TMP_EXTRACT"
+
+            # Remove nested .github inside extracted copy to avoid confusion
+            rm -rf "$BUILD_DIR/.github"
+            PROJECT_DIR="$BUILD_DIR"
+          else
+            echo "Project source already extracted at repository root."
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          ls -la "$PROJECT_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Cache AI runtime & ONNX models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/svai-deps
+          key: svai-deps-sherpa-${{ env.SHERPA_VERSION }}-dpdfnet2-48k-dpdfnet8-gtcrn-v1
+
+      - name: Download & verify sherpa-onnx AAR and studio AI models
+        shell: bash
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${{ runner.temp }}/svai-deps"
+          mkdir -p "$CACHE_DIR/libs" "$CACHE_DIR/models"
+
+          download_if_missing() {
+            local url="$1"
+            local out="$2"
+            if [ ! -s "$out" ]; then
+              echo "Downloading $(basename "$out")..."
+              curl -fSL --retry 4 --retry-delay 3 --retry-all-errors -o "$out.part" "$url"
+              mv "$out.part" "$out"
+            else
+              echo "Using cached $(basename "$out") ($(du -h "$out" | cut -f1))"
+            fi
+          }
+
+          download_if_missing "$SHERPA_AAR_URL"   "$CACHE_DIR/libs/$SHERPA_AAR_NAME"
+          download_if_missing "$DPDFNET_48K_URL"  "$CACHE_DIR/models/dpdfnet2_48khz_hr.onnx"
+          download_if_missing "$DPDFNET_8_URL"    "$CACHE_DIR/models/dpdfnet8.onnx"
+          download_if_missing "$GTCRN_URL"        "$CACHE_DIR/models/gtcrn_simple.onnx"
+
+          echo "Verifying gtcrn_simple.onnx SHA-256..."
+          echo "$GTCRN_SHA256  $CACHE_DIR/models/gtcrn_simple.onnx" | sha256sum -c -
+
+          echo "Verifying DPDFNet ONNX metadata..."
+          if python3 -m pip install --quiet --break-system-packages onnx 2>/dev/null || python3 -m pip install --quiet onnx; then
+            python3 - "$CACHE_DIR/models/dpdfnet2_48khz_hr.onnx" "$CACHE_DIR/models/dpdfnet8.onnx" << 'PYEOF'
+          import sys, onnx
+          for path in sys.argv[1:]:
+              m = onnx.load(path, load_external_data=False)
+              props = {p.key: p.value for p in m.metadata_props}
+              print(f"MODEL {path}: model_type={props.get('model_type')} profile={props.get('profile')} sample_rate={props.get('sample_rate')}")
+              assert props.get("model_type") == "dpdfnet", f"Invalid model_type in {path}: {props.get('model_type')}"
+              assert int(props.get("sample_rate", "0")) > 0, f"Invalid sample_rate in {path}"
+          print("All ONNX models verified successfully!")
+          PYEOF
+          else
+            echo "::warning::Could not install onnx Python package; skipping metadata pre-check."
+          fi
+
+          mkdir -p "$PROJECT_DIR/app/libs" "$PROJECT_DIR/app/src/main/assets/models"
+          cp -f "$CACHE_DIR/libs/$SHERPA_AAR_NAME" "$PROJECT_DIR/app/libs/"
+          cp -f "$CACHE_DIR/models/"*.onnx "$PROJECT_DIR/app/src/main/assets/models/"
+
+          ls -lh "$PROJECT_DIR/app/libs/" "$PROJECT_DIR/app/src/main/assets/models/"
+
+      - name: Decode optional release keystore from secrets
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            KS_FILE="${{ runner.temp }}/release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+            echo "KEYSTORE_FILE=$KS_FILE" >> "$GITHUB_ENV"
+            echo "Custom release keystore configured."
+          else
+            echo "No custom KEYSTORE_BASE64 secret set — signing release APK with standard debug key so it installs directly."
+          fi
+
+      - name: Run Studio DSP unit tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests != false }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build release APKs (arm64-v8a & armeabi-v7a)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Collect & rename APK artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/dist-apks"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/release"
+          ls -lh "$APK_DIR"
+
+          for abi in arm64-v8a armeabi-v7a; do
+            SRC=$(find "$APK_DIR" -maxdepth 1 -type f -name "*${abi}*.apk" | head -n 1 || true)
+            if [ -n "$SRC" ]; then
+              cp "$SRC" "$OUT_DIR/StudioVoiceAI-${abi}.apk"
+            fi
+          done
+
+          if [ -z "$(ls -A "$OUT_DIR")" ]; then
+            echo "::error::No release APKs found in $APK_DIR!"
+            exit 1
+          fi
+
+          (cd "$OUT_DIR" && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioVoiceAI-APKs
+          path: dist-apks/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip release]')) || (github.event_name == 'workflow_dispatch' && inputs.create_release == true) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('StudioVoice AI {0}', github.ref_name) || format('StudioVoice AI Build #{0}', github.run_number) }}
+          body: |
+            Автоматическая сборка **StudioVoice AI** (48 kHz DPDFNet-2 HR + DPDFNet-8 + GTCRN + Studio Mastering DSP).
+
+            - **StudioVoiceAI-arm64-v8a.apk** — для всех современных Android-смартфонов (рекомендуется)
+            - **StudioVoiceAI-armeabi-v7a.apk** — для старых 32-битных устройств
+          draft: false
+          prerelease: false
+          files: dist-apks/*
